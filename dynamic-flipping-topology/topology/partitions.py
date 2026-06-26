@@ -108,43 +108,52 @@ def sort_within_orbit(orbit_sats, positions, velocities):
 # ---------------------------------------------------------------------------
 # Inter-orbit Ring Construction  (Paper Section 2.2, Observation #1)
 #
-# Uses greedy 1-to-1 nearest-neighbour matching between each pair of
-# adjacent orbits.  The 1-to-1 constraint ensures that each satellite
-# has at most one forward and one backward inter-orbit candidate, which
-# is critical for the mutual-confirmation step in Algorithm 1.
+# Rank-preserving 1-to-1 matching between adjacent orbits. Satellites in each
+# plane are already sorted along-track (sort_within_orbit), so rank r in plane
+# j and rank r in plane j+1 sit at (nearly) the same argument of latitude.
+# Matching by rank therefore threads a consistent forward link across every
+# plane, producing the paper's long-lived closed-loop rings (Observation #1).
+#
+# Greedy *geometric* nearest-neighbour matching does NOT preserve rank: the
+# closest satellite in the next plane can be at a different along-track phase,
+# so the forward chain drifts and the rings shatter into many short fragments.
+# The 1-to-1 constraint is kept (each satellite gets at most one forward and
+# one backward candidate) for the mutual-confirmation step in Algorithm 1.
 # ---------------------------------------------------------------------------
 
 def _match_adjacent_orbits(positions, sats_curr, sats_next):
     """
-    Greedy 1-to-1 nearest-neighbour matching between two adjacent orbits.
-    Sorts all cross-orbit pairs by distance and assigns greedily so that
-    each satellite is matched at most once.
+    Rank-preserving 1-to-1 matching between two adjacent orbits.
+
+    sats_curr / sats_next are along-track-sorted satellite indices. Rank r in
+    one plane is matched to rank r in the next, aligning the rings by phase so
+    forward links thread the whole constellation. When plane sizes differ, the
+    surplus high-rank satellites in the larger plane are left unmatched (they
+    fall to re-acquisition that frame), rather than being force-matched to a
+    geometrically distant peer.
     """
-    pairs = []
-    for s in sats_curr:
-        for q in sats_next:
-            d = np.linalg.norm(positions[s] - positions[q])
-            pairs.append((d, s, q))
-    pairs.sort()
-
-    matched_curr, matched_next = set(), set()
     forward, backward = {}, {}
-
-    for _, s, q in pairs:
-        if s in matched_curr or q in matched_next:
-            continue
+    m = min(len(sats_curr), len(sats_next))
+    for r in range(m):
+        s, q = sats_curr[r], sats_next[r]
         forward[s] = q
         backward[q] = s
-        matched_curr.add(s)
-        matched_next.add(q)
-
     return forward, backward
 
 
 def build_rings(positions, orbit_partition, orbit_order, velocities=None):
     """
-    Build inter-orbit rings by 1-to-1 nearest-neighbour matching across
-    adjacent orbital planes.
+    Build the inter-orbit ring partition R by rank-preserving matching across
+    adjacent orbital planes, then keep only the closed loops.
+
+    Per the paper (§2.2/§3.1) the ring partition organizes a *subset* of
+    satellites into a small number of long-lived closed-loop rings; the
+    candidate set of an on-ring satellite is its two ring neighbours (Eq. 10).
+    Rank-preserving matching threads a forward link through every plane, so the
+    satellites present in all planes close into full-length rings. Satellites in
+    over-populated planes that have no rank-consistent partner form open chains
+    and are simply off-ring (no inter-orbit candidates) — they are excluded from
+    ring_neighbors rather than force-paired to a distant satellite.
 
     Args:
         positions:       [N, 3] satellite ECI positions at reference time
@@ -154,7 +163,8 @@ def build_rings(positions, orbit_partition, orbit_order, velocities=None):
 
     Returns:
         ring_neighbors: {sat_idx: [prev_orbit_neighbor, next_orbit_neighbor]}
-        rings:          list of rings, sorted largest-first
+                        for on-ring satellites only
+        rings:          list of closed rings, sorted largest-first
     """
     n_orbits = len(orbit_order)
     forward_all = {}
@@ -171,12 +181,9 @@ def build_rings(positions, orbit_partition, orbit_order, velocities=None):
         forward_all.update(fwd)
         backward_all.update(bwd)
 
-    ring_neighbors = {}
-    all_sats = set(forward_all.keys()) | set(backward_all.keys())
-    for s in all_sats:
-        ring_neighbors[s] = [backward_all.get(s), forward_all.get(s)]
-
-    # Trace rings by following forward links
+    # Trace forward links and keep only the closed loops (true rings). An open
+    # chain ends at a satellite with no forward link, or re-enters an earlier
+    # loop; its satellites are off-ring.
     visited = set()
     rings = []
     for start in sorted(forward_all.keys()):
@@ -189,8 +196,16 @@ def build_rings(positions, orbit_partition, orbit_order, velocities=None):
             ring.append(cur)
             visited.add(cur)
             cur = forward_all.get(cur)
-        if len(ring) > 1:
+        if cur == start and len(ring) > 2:   # closed loop
             rings.append(ring)
 
     rings.sort(key=len, reverse=True)
+
+    # Ring neighbours are defined only for on-ring satellites (C_s = N_s^R).
+    ring_neighbors = {}
+    for ring in rings:
+        m = len(ring)
+        for i, s in enumerate(ring):
+            ring_neighbors[s] = [ring[(i - 1) % m], ring[(i + 1) % m]]
+
     return ring_neighbors, rings
