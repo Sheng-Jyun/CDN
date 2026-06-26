@@ -67,6 +67,98 @@ def _lateral_side(pos, vel, pos_neighbor):
     return 1 if np.dot(pos_neighbor - pos, lateral) > 0 else -1
 
 
+def _reconstruct_loops(ring_neighbors):
+    """Trace the rings by following the forward ring-neighbour.
+
+    ring_neighbors[s] = [backward, forward] fully determines the structure.
+    Returns (nodes, closed) per ring: closed=True is a true cycle (the last
+    node's forward points back to the start), closed=False is an open chain
+    (e.g. surplus satellites in an over-populated plane) whose endpoints have
+    only one ring edge. Each ring is anchored at its lowest satellite id, so
+    the traversal is deterministic.
+    """
+    visited = set()
+    loops = []
+    for start in sorted(ring_neighbors.keys()):
+        if start in visited:
+            continue
+        nodes = []
+        cur = start
+        while cur is not None and cur not in visited:
+            nodes.append(cur)
+            visited.add(cur)
+            nbr = ring_neighbors.get(cur)
+            cur = nbr[1] if nbr is not None else None
+        closed = cur == start and len(nodes) > 2
+        loops.append((nodes, closed))
+    return loops
+
+
+def _edge_feasible(s, q, positions, velocities, omega_max, d_max):
+    """A ring edge (s, q) is feasible iff distance <= d_max AND ω <= ω_max."""
+    if s is None or q is None:
+        return False
+    if np.linalg.norm(positions[s] - positions[q]) > d_max:
+        return False
+    omega = compute_los_angular_velocity(
+        positions[s], positions[q], velocities[s], velocities[q])
+    return omega <= omega_max
+
+
+def _match_ring(nodes, closed, positions, velocities, omega_max, d_max):
+    """One-laser maximum matching over one ring (Eq. 12).
+
+    Edge i connects nodes[i] to its forward neighbour; feasible[i] is its
+    feasibility. A closed ring of n nodes has n edges (the last wraps to
+    nodes[0]); an open chain has n-1 edges and never wraps. Each satellite has
+    a single lateral laser, so no two active edges may share a satellite: we
+    take a maximum matching of the feasible edges. Infeasible edges cut the
+    ring into open runs; within each run we take alternating edges. For a fully
+    feasible closed ring we take every other edge from index 0, leaving the
+    wrap edge free so nodes[0] is used only once.
+
+    This is the edge-level "facing" pairing of Observation #3: an inter-orbit
+    link is a mutual relationship between two ring neighbours, not a per-node
+    side preference (which cannot form ring links — both endpoints point away).
+
+    Returns (matched_pairs, feasible) so the caller can score re-acquisition.
+    """
+    n = len(nodes)
+    if n < 2:
+        return [], []
+    n_edges = n if closed else n - 1
+    feasible = [
+        _edge_feasible(nodes[i], nodes[(i + 1) % n], positions, velocities,
+                       omega_max, d_max)
+        for i in range(n_edges)
+    ]
+
+    matched = []
+    if closed and all(feasible):
+        for i in range(0, n - (n % 2), 2):
+            matched.append((nodes[i], nodes[(i + 1) % n]))
+        return matched, feasible
+
+    # Walk the edges, taking alternating feasible edges and resetting at every
+    # infeasible edge. For a closed ring, start just after the first infeasible
+    # edge so no run wraps the boundary; for an open chain, walk left to right.
+    order = range(n_edges)
+    if closed:
+        start = feasible.index(False)
+        order = ((start + k) % n_edges for k in range(n_edges))
+    last_taken = False
+    for idx in order:
+        if not feasible[idx]:
+            last_taken = False
+            continue
+        if last_taken:
+            last_taken = False
+        else:
+            matched.append((nodes[idx], nodes[(idx + 1) % n]))
+            last_taken = True
+    return matched, feasible
+
+
 def compute_frame(positions, velocities, orbit_partition, orbit_order,
                   ring_neighbors, *, omega_max=OMEGA_MAX, d_max=D_MAX):
     """
@@ -94,55 +186,34 @@ def compute_frame(positions, velocities, orbit_partition, orbit_order,
         for k in range(n):
             intra_links.append((sats[k], sats[(k + 1) % n]))
 
-    # ---- Step 2: inter-orbit edge selection (Eqs. 10-12) ----
-    selected_peer = {}
-    re_acquisition = set()
-
-    for sat_idx, (prev_n, next_n) in ring_neighbors.items():
-        candidates = [c for c in (prev_n, next_n) if c is not None]
-
-        feasible = []
-        for cand in candidates:
-            d = np.linalg.norm(positions[cand] - positions[sat_idx])
-            if d > d_max:
-                continue
-            omega = compute_los_angular_velocity(
-                positions[sat_idx], positions[cand],
-                velocities[sat_idx], velocities[cand])
-            if omega > omega_max:
-                re_acquisition.add(sat_idx)
-                continue
-            feasible.append(cand)
-
-        if not feasible:
-            selected_peer[sat_idx] = None
-            continue
-
-        if len(feasible) == 1:
-            selected_peer[sat_idx] = feasible[0]
-        else:
-            # Observation #3: select the neighbour on the lateral-laser side.
-            side_0 = _lateral_side(positions[sat_idx], velocities[sat_idx],
-                                   positions[feasible[0]])
-            side_1 = _lateral_side(positions[sat_idx], velocities[sat_idx],
-                                   positions[feasible[1]])
-            if side_0 == -1:
-                selected_peer[sat_idx] = feasible[0]
-            elif side_1 == -1:
-                selected_peer[sat_idx] = feasible[1]
-            else:
-                d0 = np.linalg.norm(positions[feasible[0]] - positions[sat_idx])
-                d1 = np.linalg.norm(positions[feasible[1]] - positions[sat_idx])
-                selected_peer[sat_idx] = feasible[0] if d0 < d1 else feasible[1]
-
-    # ---- Step 3: mutual confirmation (Eq. 13) ----
+    # ---- Step 2: inter-orbit edges as a one-laser matching per ring ----
+    # The rings are persistent (Observation #1). Within each closed loop we
+    # keep the active inter-orbit links as a maximum matching of the feasible
+    # ring edges, so every satellite drives at most one lateral laser (Eq. 12)
+    # and each link is a mutual facing pair (Observation #3 / Eq. 13). A
+    # per-node "pick the left candidate" rule cannot do this: both endpoints of
+    # a ring edge would point away from each other and the link never confirms.
+    loops = _reconstruct_loops(ring_neighbors)
     inter_links = []
-    seen = set()
-    for sat_idx, peer in selected_peer.items():
-        if peer is not None and selected_peer.get(peer) == sat_idx:
-            pair = (min(sat_idx, peer), max(sat_idx, peer))
-            if pair not in seen:
-                inter_links.append(pair)
-                seen.add(pair)
+    re_acquisition = set()
+    for nodes, closed in loops:
+        n = len(nodes)
+        matched, feasible = _match_ring(nodes, closed, positions, velocities,
+                                        omega_max, d_max)
+        for u, v in matched:
+            inter_links.append((min(u, v), max(u, v)))
+        # Re-acquisition: a satellite with at least one ring edge but no
+        # feasible one this frame has lost its inter-orbit peer (distance/ω_max).
+        for i in range(n):
+            incident = []
+            if closed:
+                incident = [feasible[(i - 1) % n], feasible[i]]
+            else:
+                if i > 0:
+                    incident.append(feasible[i - 1])
+                if i < n - 1:
+                    incident.append(feasible[i])
+            if incident and not any(incident):
+                re_acquisition.add(nodes[i])
 
     return intra_links, inter_links, re_acquisition
